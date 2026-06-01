@@ -1,318 +1,447 @@
 /**
- * Green Team Asset Tracker — Apps Script Backend (v1.1)
- * Adds: edit tracking (modified_by, modified_at) + ChangeLog audit tab.
+ * Green Team Asset Tracker
+ * Google Sheets + Drive + Apps Script backend
+ *
+ * Setup:
+ * 1) Create a Google Sheet and import Assets_import_for_Google_Sheets.csv into a tab named Assets.
+ * 2) Add a tab named Users with columns: Email, Role, Active.
+ * 3) Create a Drive folder for asset photos.
+ * 4) In Apps Script, Project Settings > Script Properties:
+ *    ASSET_PHOTO_FOLDER_ID = your Drive folder ID
+ *    APP_PASSWORD = the password your team will use
+ * 5) Deploy > New deployment > Web app > Who has access: Anyone.
  */
 
-// ============================================================
-// CONFIG
-// ============================================================
-const SHEET_ID  = 'PASTE_YOUR_SHEET_ID_HERE';
-const FOLDER_ID = 'PASTE_YOUR_FOLDER_ID_HERE';
-const SHEET_TAB = '';        // leave blank to use first tab
-const APP_PASSWORD = '';     // leave '' for no password
+const SHEET_ASSETS = 'Assets';
+const SHEET_DELETED = 'Deleted Assets';
+const SHEET_USERS = 'Users';
+const PROP_APP_PASSWORD = 'APP_PASSWORD';
 
-const LOG_SHEET_NAME = 'ChangeLog';
-const HEADERS     = ['asset_id', 'brand', 'description', 'model', 'serial', 'tagged', 'photos', 'modified_by', 'modified_at', 'status'];
-const LOG_HEADERS = ['timestamp', 'user', 'action', 'asset_id', 'details'];
-const VALID_STATUSES = ['active', 'retired', 'lost'];
+const REQUIRED_ASSET_HEADERS = [
+  'Record ID',
+  'Asset Number',
+  'Brand',
+  'Tool Description',
+  'Model Number',
+  'Serial Number',
+  'Asset Tag Y/N',
+  'Status',
+  'Location',
+  'Assigned To',
+  'Photo Folder URL',
+  'Photo File URLs',
+  'Notes',
+  'Last Updated',
+  'Updated By'
+];
 
-function normalizeStatus(s) {
-  const v = String(s || '').toLowerCase().trim();
-  return VALID_STATUSES.indexOf(v) >= 0 ? v : 'active';
+function doGet() {
+  ensureSetup_();
+  return HtmlService
+    .createHtmlOutputFromFile('Index')
+    .setTitle("McCoy's Green Team Asset Tracker")
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL)
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1, viewport-fit=cover');
 }
 
-// ============================================================
-// ROUTER
-// ============================================================
-function doGet(e)  { return handle(e, 'GET'); }
-function doPost(e) { return handle(e, 'POST'); }
+function getBootstrap(appPassword) {
+  ensureSetup_();
+  const user = getAuthorizedUser_(appPassword);
+  return {
+    appName: "McCoy's Green Team Asset Tracker",
+    user,
+    canEdit: true,
+    canDelete: true,
+    headers: REQUIRED_ASSET_HEADERS
+  };
+}
 
-function handle(e, method) {
-  try {
-    let params = {};
-    if (method === 'POST' && e.postData && e.postData.contents) {
-      params = JSON.parse(e.postData.contents);
-    } else if (e.parameter) {
-      params = e.parameter;
-    }
-    const action = params.action || 'list';
+function listAssets(appPassword) {
+  ensureSetup_();
+  requirePassword_(appPassword);
+  const sheet = SpreadsheetApp.getActive().getSheetByName(SHEET_ASSETS);
+  const rows = getSheetObjects_(sheet);
+  return rows.filter(r => String(r.Status || '').toLowerCase() !== 'deleted');
+}
 
-    if (APP_PASSWORD && action !== 'ping') {
-      if (params.password !== APP_PASSWORD) return out({ ok: false, error: 'Unauthorized' });
-    }
+function saveAsset(asset, photoPayloads, appPassword) {
+  ensureSetup_();
+  const user = getAuthorizedUser_(appPassword);
 
-    switch (action) {
-      case 'ping':        return out({ ok: true, hasPassword: !!APP_PASSWORD, version: '1.2' });
-      case 'list':        return out(listAssets());
-      case 'add':         return out(addAsset(params));
-      case 'update':      return out(updateAsset(params));
-      case 'delete':      return out(deleteAsset(params));
-      case 'uploadPhoto': return out(uploadPhoto(params));
-      case 'deletePhoto': return out(deletePhoto(params));
-      case 'history':     return out(getHistory(params));
-      default:            return out({ ok: false, error: 'Unknown action: ' + action });
+  if (!photoPayloads && asset && Array.isArray(asset.photoPayloads)) {
+    photoPayloads = asset.photoPayloads;
+    delete asset.photoPayloads;
+  }
+
+  asset = sanitizeAsset_(asset || {});
+  const sheet = SpreadsheetApp.getActive().getSheetByName(SHEET_ASSETS);
+  const values = sheet.getDataRange().getValues();
+  const headers = values[0];
+  const recordIdCol = headers.indexOf('Record ID');
+  const assetNumberCol = headers.indexOf('Asset Number');
+
+  if (!asset['Asset Number']) {
+    throw new Error('Asset Number is required.');
+  }
+
+  asset['Record ID'] = asset['Record ID'] || Utilities.getUuid();
+  asset['Last Updated'] = new Date();
+  asset['Updated By'] = user.email;
+
+  let rowIndex = -1;
+  for (let r = 1; r < values.length; r++) {
+    if (String(values[r][recordIdCol]) === String(asset['Record ID'])) {
+      rowIndex = r + 1;
+      break;
     }
-  } catch (err) {
-    return out({ ok: false, error: String(err && err.message || err) });
+  }
+
+  if (rowIndex === -1) {
+    // Warn on duplicate asset numbers but allow it because the uploaded file already has one.
+    // The internal Record ID keeps each row unique.
+    const nextRow = headers.map(h => asset[h] || '');
+    sheet.appendRow(nextRow);
+    rowIndex = sheet.getLastRow();
+  } else {
+    const nextRow = headers.map(h => asset[h] !== undefined ? asset[h] : values[rowIndex - 1][headers.indexOf(h)]);
+    sheet.getRange(rowIndex, 1, 1, headers.length).setValues([nextRow]);
+  }
+
+  if (photoPayloads && photoPayloads.length) {
+    const uploadResult = uploadPhotosForAsset_(asset['Asset Number'], photoPayloads);
+    setCellByHeader_(sheet, rowIndex, 'Photo Folder URL', uploadResult.folderUrl);
+    setCellByHeader_(sheet, rowIndex, 'Photo File URLs', uploadResult.fileUrls.join('\n'));
+  }
+
+  return getAssetByRecordId_(asset['Record ID']);
+}
+
+function deleteAsset(recordId, appPassword) {
+  ensureSetup_();
+  const user = getAuthorizedUser_(appPassword);
+
+  const ss = SpreadsheetApp.getActive();
+  const sheet = ss.getSheetByName(SHEET_ASSETS);
+  const deletedSheet = ss.getSheetByName(SHEET_DELETED);
+  const values = sheet.getDataRange().getValues();
+  const headers = values[0];
+  const recordIdCol = headers.indexOf('Record ID');
+
+  for (let r = 1; r < values.length; r++) {
+    if (String(values[r][recordIdCol]) === String(recordId)) {
+      const row = values[r].slice();
+      const statusCol = headers.indexOf('Status');
+      const lastUpdatedCol = headers.indexOf('Last Updated');
+      const updatedByCol = headers.indexOf('Updated By');
+
+      if (statusCol >= 0) row[statusCol] = 'Deleted';
+      if (lastUpdatedCol >= 0) row[lastUpdatedCol] = new Date();
+      if (updatedByCol >= 0) row[updatedByCol] = user.email;
+
+      deletedSheet.appendRow(row);
+      sheet.deleteRow(r + 1);
+      return { ok: true };
+    }
+  }
+
+  throw new Error('Asset was not found.');
+}
+
+function listDeletedAssets(appPassword) {
+  ensureSetup_();
+  requirePassword_(appPassword);
+  const sheet = SpreadsheetApp.getActive().getSheetByName(SHEET_DELETED);
+  const rows = getSheetObjects_(sheet);
+  return rows.map(r => {
+    r.Status = 'Retired';
+    return r;
+  });
+}
+
+function getDeletedAssets(appPassword) {
+  return listDeletedAssets(appPassword);
+}
+
+function loadDeletedAssets(appPassword) {
+  return listDeletedAssets(appPassword);
+}
+
+function getRetiredAssets(appPassword) {
+  return listDeletedAssets(appPassword);
+}
+
+function listRetiredAssets(appPassword) {
+  return listDeletedAssets(appPassword);
+}
+
+function getAssetByRecordId_(recordId) {
+  const sheet = SpreadsheetApp.getActive().getSheetByName(SHEET_ASSETS);
+  const rows = getSheetObjects_(sheet).filter(r => String(r.Status || '').toLowerCase() !== 'deleted');
+  return rows.find(r => String(r['Record ID']) === String(recordId)) || null;
+}
+
+function uploadPhotosForAsset_(assetNumber, photoPayloads) {
+  const root = getRootPhotoFolder_();
+  const folder = getOrCreateChildFolder_(root, cleanFolderName_(assetNumber));
+  const fileUrls = [];
+
+  photoPayloads.forEach((p, index) => {
+    if (!p || !p.dataUrl) return;
+    const blob = dataUrlToBlob_(p.dataUrl, p.name || `asset-${assetNumber}-${Date.now()}-${index}.jpg`);
+    const file = folder.createFile(blob);
+    file.setDescription(`Asset ${assetNumber}`);
+    fileUrls.push(file.getUrl());
+  });
+
+  return {
+    folderUrl: folder.getUrl(),
+    fileUrls
+  };
+}
+
+function ensureSetup_() {
+  const ss = SpreadsheetApp.getActive();
+  let assets = ss.getSheetByName(SHEET_ASSETS);
+  if (!assets) assets = ss.insertSheet(SHEET_ASSETS);
+  ensureHeaders_(assets, REQUIRED_ASSET_HEADERS);
+
+  let deleted = ss.getSheetByName(SHEET_DELETED);
+  if (!deleted) deleted = ss.insertSheet(SHEET_DELETED);
+  ensureHeaders_(deleted, REQUIRED_ASSET_HEADERS);
+
+  let users = ss.getSheetByName(SHEET_USERS);
+  if (!users) {
+    users = ss.insertSheet(SHEET_USERS);
+    users.getRange(1, 1, 1, 3).setValues([['Email', 'Role', 'Active']]);
+    users.getRange(2, 1, 1, 3).setValues([[Session.getActiveUser().getEmail(), 'Admin', true]]);
   }
 }
 
-function out(obj) {
-  return ContentService.createTextOutput(JSON.stringify(obj))
-    .setMimeType(ContentService.MimeType.JSON);
-}
-
-// ============================================================
-// SHEET HELPERS
-// ============================================================
-function getSheet() {
-  const ss = SpreadsheetApp.openById(SHEET_ID);
-  if (SHEET_TAB) return ss.getSheetByName(SHEET_TAB);
-  return ss.getSheets()[0];
-}
-
-function ensureHeaders(sheet) {
-  const lastCol = sheet.getLastColumn();
-  const lastRow = sheet.getLastRow();
-  if (lastRow === 0 || lastCol === 0) {
-    sheet.getRange(1, 1, 1, HEADERS.length).setValues([HEADERS]);
+function ensureHeaders_(sheet, requiredHeaders) {
+  const lastCol = Math.max(sheet.getLastColumn(), requiredHeaders.length);
+  const current = sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(String);
+  if (sheet.getLastRow() === 0 || current.every(h => !h.trim())) {
+    sheet.getRange(1, 1, 1, requiredHeaders.length).setValues([requiredHeaders]);
     sheet.setFrozenRows(1);
     return;
   }
-  // Append any missing columns at the end (preserves user's existing headers)
-  const existing = sheet.getRange(1, 1, 1, Math.max(lastCol, HEADERS.length)).getValues()[0];
-  let dirty = false;
-  for (let i = 0; i < HEADERS.length; i++) {
-    if (!existing[i]) { existing[i] = HEADERS[i]; dirty = true; }
+
+  const missing = requiredHeaders.filter(h => !current.includes(h));
+  if (missing.length) {
+    sheet.getRange(1, current.length + 1, 1, missing.length).setValues([missing]);
   }
-  if (dirty) {
-    sheet.getRange(1, 1, 1, HEADERS.length).setValues([existing.slice(0, HEADERS.length)]);
-  }
+  sheet.setFrozenRows(1);
 }
 
-function getLogSheet() {
-  const ss = SpreadsheetApp.openById(SHEET_ID);
-  let sheet = ss.getSheetByName(LOG_SHEET_NAME);
-  if (!sheet) {
-    sheet = ss.insertSheet(LOG_SHEET_NAME);
-    sheet.getRange(1, 1, 1, LOG_HEADERS.length).setValues([LOG_HEADERS]);
-    sheet.setFrozenRows(1);
-  }
-  return sheet;
-}
-
-function logChange(action, assetId, user, details) {
-  try {
-    const sheet = getLogSheet();
-    sheet.appendRow([new Date(), user || '(unknown)', action, assetId, details || '']);
-  } catch (e) { /* non-fatal */ }
-}
-
-function findRowByAssetId(sheet, assetId) {
-  const lastRow = sheet.getLastRow();
-  if (lastRow < 2) return -1;
-  const ids = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
-  for (let i = 0; i < ids.length; i++) {
-    if (String(ids[i][0]).trim() === String(assetId).trim()) return i + 2;
-  }
-  return -1;
-}
-
-function parsePhotos(s) {
-  if (!s) return [];
-  const str = String(s);
-  try {
-    const arr = JSON.parse(str);
-    if (Array.isArray(arr)) return arr;
-  } catch (e) {
-    return str.split(',').filter(Boolean).map(id => ({ id: id.trim(), name: '' }));
-  }
-  return [];
-}
-
-function stringifyPhotos(arr) {
-  if (!arr || !arr.length) return '';
-  return JSON.stringify(arr);
-}
-
-function isoDate(v) {
-  if (!v) return '';
-  if (v instanceof Date) return v.toISOString();
-  return String(v);
-}
-
-// ============================================================
-// LIST
-// ============================================================
-function listAssets() {
-  const sheet = getSheet();
-  ensureHeaders(sheet);
-  const lastRow = sheet.getLastRow();
-  if (lastRow < 2) return { ok: true, assets: [] };
-  const values = sheet.getRange(2, 1, lastRow - 1, HEADERS.length).getValues();
-  const assets = [];
-  for (let i = 0; i < values.length; i++) {
-    const r = values[i];
-    if (!r[0]) continue;
-    assets.push({
-      asset_id:    String(r[0]).trim(),
-      brand:       String(r[1] || ''),
-      description: String(r[2] || ''),
-      model:       String(r[3] || ''),
-      serial:      String(r[4] || ''),
-      tagged:      String(r[5] || 'Y').toUpperCase(),
-      photos:      parsePhotos(r[6]),
-      modified_by: String(r[7] || ''),
-      modified_at: isoDate(r[8]),
-      status:      normalizeStatus(r[9]),
-      _row: i + 2
+function getSheetObjects_(sheet) {
+  const data = sheet.getDataRange().getValues();
+  if (data.length < 2) return [];
+  const headers = data[0].map(String);
+  return data.slice(1)
+    .filter(row => row.some(cell => cell !== ''))
+    .map(row => {
+      const obj = {};
+      headers.forEach((h, i) => {
+        if (!h) return;
+        obj[h] = row[i] instanceof Date ? row[i].toISOString() : row[i];
+      });
+      return obj;
     });
-  }
-  return { ok: true, assets: assets };
 }
 
-// ============================================================
-// CRUD
-// ============================================================
-function addAsset(p) {
-  const sheet = getSheet();
-  ensureHeaders(sheet);
-  const id = String(p.asset_id || '').trim();
-  const user = String(p.user || '').trim();
-  if (!id) return { ok: false, error: 'asset_id required' };
-  if (findRowByAssetId(sheet, id) > 0) return { ok: false, error: 'Asset ID already exists' };
+function sanitizeAsset_(asset) {
+  asset = asset || {};
 
-  const now = new Date();
-  sheet.appendRow([
-    id, p.brand || '', p.description || '', p.model || '', p.serial || '',
-    (p.tagged || 'Y').toUpperCase(),
-    stringifyPhotos(p.photos || []),
-    user, now,
-    normalizeStatus(p.status)
-  ]);
-  logChange('added', id, user, '');
-  return { ok: true };
-}
+  // Accept both Google Sheet header names and the front-end camelCase names.
+  const aliases = {
+    'Record ID': ['Record ID', 'recordId', 'id'],
+    'Asset Number': ['Asset Number', 'Asset #', 'assetNumber', 'asset #', 'Asset#'],
+    'Brand': ['Brand', 'brand'],
+    'Tool Description': ['Tool Description', 'Tool Name', 'Tool', 'Asset Name', 'Description', 'Item', 'toolName'],
+    'Model Number': ['Model Number', 'Model', 'model'],
+    'Serial Number': ['Serial Number', 'Serial #', 'Serial', 'serial'],
+    'Asset Tag Y/N': ['Asset Tag Y/N', 'Asset Tag', 'assetTag'],
+    'Status': ['Status', 'status'],
+    'Location': ['Location', 'location'],
+    'Assigned To': ['Assigned To', 'Assigned', 'assignedTo', 'assigned'],
+    'Photo Folder URL': ['Photo Folder URL', 'Photo Folder', 'Photo Link', 'Photo Folder Link', 'photoFolder', 'photoUrl', 'photoLink'],
+    'Photo File URLs': ['Photo File URLs', 'Photo Files', 'photos', 'photoFiles'],
+    'Notes': ['Notes', 'notes'],
+    'Last Updated': ['Last Updated', 'lastUpdated'],
+    'Updated By': ['Updated By', 'updatedBy']
+  };
 
-function updateAsset(p) {
-  const sheet = getSheet();
-  const id = String(p.asset_id || '').trim();
-  const user = String(p.user || '').trim();
-  const row = findRowByAssetId(sheet, id);
-  if (row < 0) return { ok: false, error: 'Asset not found' };
-
-  // Compute a small diff for the log (compare incoming vs existing)
-  const existing = sheet.getRange(row, 1, 1, HEADERS.length).getValues()[0];
-  const incoming = [
-    id, p.brand || '', p.description || '', p.model || '', p.serial || '',
-    (p.tagged || 'Y').toUpperCase(),
-    stringifyPhotos(p.photos || []),
-    user, new Date(),
-    normalizeStatus(p.status)
-  ];
-  // [columnIndex, fieldName] for comparison (skips modified_by/modified_at)
-  const compareFields = [
-    [0, 'asset_id'], [1, 'brand'], [2, 'description'], [3, 'model'],
-    [4, 'serial'], [5, 'tagged'], [6, 'photos'], [9, 'status']
-  ];
-  const changedFields = [];
-  for (const cf of compareFields) {
-    const idx = cf[0], name = cf[1];
-    const a = name === 'status' ? normalizeStatus(existing[idx]) : String(existing[idx] || '');
-    const b = String(incoming[idx] || '');
-    if (a !== b) {
-      if (name === 'photos') {
-        const oldCount = parsePhotos(existing[idx]).length;
-        const newCount = parsePhotos(incoming[idx]).length;
-        changedFields.push('photos (' + oldCount + '→' + newCount + ')');
-      } else if (name === 'status') {
-        changedFields.push('status (' + a + '→' + b + ')');
-      } else {
-        changedFields.push(name);
+  const clean = {};
+  REQUIRED_ASSET_HEADERS.forEach(header => {
+    const keys = aliases[header] || [header];
+    let value = '';
+    for (let i = 0; i < keys.length; i++) {
+      if (asset[keys[i]] !== undefined && asset[keys[i]] !== null) {
+        value = asset[keys[i]];
+        break;
       }
     }
-  }
+    clean[header] = value;
+  });
 
-  sheet.getRange(row, 1, 1, HEADERS.length).setValues([incoming]);
-
-  if (changedFields.length) {
-    logChange('edited', id, user, 'changed: ' + changedFields.join(', '));
-  }
-  return { ok: true };
+  clean['Asset Number'] = String(clean['Asset Number'] || '').trim();
+  clean['Brand'] = String(clean['Brand'] || '').trim();
+  clean['Tool Description'] = String(clean['Tool Description'] || '').trim();
+  clean['Model Number'] = String(clean['Model Number'] || '').trim();
+  clean['Serial Number'] = String(clean['Serial Number'] || '').trim();
+  clean['Asset Tag Y/N'] = String(clean['Asset Tag Y/N'] || '').trim().toUpperCase();
+  clean['Status'] = clean['Status'] || 'Active';
+  return clean;
 }
 
-function deleteAsset(p) {
-  const sheet = getSheet();
-  const id = String(p.asset_id || '').trim();
-  const user = String(p.user || '').trim();
-  const row = findRowByAssetId(sheet, id);
-  if (row < 0) return { ok: false, error: 'Asset not found' };
+function setCellByHeader_(sheet, rowIndex, header, value) {
+  const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0].map(String);
+  const colIndex = headers.indexOf(header) + 1;
+  if (colIndex > 0) sheet.getRange(rowIndex, colIndex).setValue(value);
+}
 
-  // Snapshot for log + photo cleanup
-  const rowVals = sheet.getRange(row, 1, 1, HEADERS.length).getValues()[0];
-  const photos = parsePhotos(rowVals[6]);
-  for (let i = 0; i < photos.length; i++) {
-    try { DriveApp.getFileById(photos[i].id).setTrashed(true); } catch (e) { /* ignore */ }
+
+function requirePassword_(appPassword) {
+  const savedPassword = String(PropertiesService.getScriptProperties().getProperty(PROP_APP_PASSWORD) || '').trim();
+  if (!savedPassword) {
+    throw new Error('APP_PASSWORD is not set. In Apps Script, go to Project Settings > Script Properties and add APP_PASSWORD.');
   }
 
-  sheet.deleteRow(row);
-  logChange('deleted', id, user, rowVals[2] ? 'was: ' + rowVals[2] : '');
-  return { ok: true };
-}
-
-// ============================================================
-// HISTORY
-// ============================================================
-function getHistory(p) {
-  const limit = Math.min(parseInt(p.limit, 10) || 200, 1000);
-  const sheet = getLogSheet();
-  const lastRow = sheet.getLastRow();
-  if (lastRow < 2) return { ok: true, entries: [] };
-  const start = Math.max(2, lastRow - limit + 1);
-  const count = lastRow - start + 1;
-  const values = sheet.getRange(start, 1, count, LOG_HEADERS.length).getValues();
-  const entries = values.map(r => ({
-    timestamp: isoDate(r[0]),
-    user:      String(r[1] || ''),
-    action:    String(r[2] || ''),
-    asset_id:  String(r[3] || ''),
-    details:   String(r[4] || '')
-  })).reverse(); // newest first
-  return { ok: true, entries: entries };
-}
-
-// ============================================================
-// PHOTOS
-// ============================================================
-function uploadPhoto(p) {
-  if (!p.data) return { ok: false, error: 'No image data' };
-  if (!p.asset_id) return { ok: false, error: 'asset_id required' };
-
-  let b64 = String(p.data);
-  const comma = b64.indexOf(',');
-  if (b64.indexOf('data:') === 0 && comma > 0) b64 = b64.substring(comma + 1);
-
-  const bytes = Utilities.base64Decode(b64);
-  const mime = p.mime || 'image/jpeg';
-  const ext = mime.indexOf('png') >= 0 ? 'png' : 'jpg';
-  const filename = (p.asset_id + '_' + new Date().getTime() + '.' + ext);
-  const blob = Utilities.newBlob(bytes, mime, filename);
-
-  const folder = DriveApp.getFolderById(FOLDER_ID);
-  const file = folder.createFile(blob);
-  try {
-    file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
-  } catch (e) { /* workspace block — non-fatal */ }
-
-  return { ok: true, id: file.getId(), name: file.getName() };
-}
-
-function deletePhoto(p) {
-  if (!p.id) return { ok: false, error: 'photo id required' };
-  try {
-    DriveApp.getFileById(p.id).setTrashed(true);
-    return { ok: true };
-  } catch (e) {
-    return { ok: false, error: String(e) };
+  const submittedPassword = String(appPassword || '').trim();
+  if (submittedPassword !== savedPassword) {
+    throw new Error('Incorrect password.');
   }
+
+  return true;
+}
+
+function getAuthorizedUser_(appPassword) {
+  requirePassword_(appPassword);
+  const email = Session.getActiveUser().getEmail() || 'Password Access';
+  return { email, role: 'Admin' };
+}
+
+function getCurrentUser_() {
+  const email = Session.getActiveUser().getEmail() || '';
+  const role = getUserRole_(email);
+  return { email, role };
+}
+
+function getUserRole_(email) {
+  if (!email) return 'Viewer';
+  const sheet = SpreadsheetApp.getActive().getSheetByName(SHEET_USERS);
+  if (!sheet) return 'Viewer';
+
+  const rows = getSheetObjects_(sheet);
+  const match = rows.find(r =>
+    String(r.Email || '').toLowerCase() === email.toLowerCase() &&
+    String(r.Active || '').toLowerCase() !== 'false'
+  );
+
+  // If Users sheet is blank, make current signed-in owner admin.
+  if (!match && rows.length === 0) return 'Admin';
+
+  return match ? String(match.Role || 'Viewer') : 'Viewer';
+}
+
+function getRootPhotoFolder_() {
+  const props = PropertiesService.getScriptProperties();
+  const folderId = props.getProperty('ASSET_PHOTO_FOLDER_ID');
+  if (folderId) return DriveApp.getFolderById(folderId);
+
+  // Fallback: create a folder if no script property was set.
+  const folder = getOrCreateRootFolderByName_('Green Team Asset Photos');
+  props.setProperty('ASSET_PHOTO_FOLDER_ID', folder.getId());
+  return folder;
+}
+
+function getOrCreateRootFolderByName_(name) {
+  const folders = DriveApp.getFoldersByName(name);
+  return folders.hasNext() ? folders.next() : DriveApp.createFolder(name);
+}
+
+function getOrCreateChildFolder_(parent, name) {
+  const folders = parent.getFoldersByName(name);
+  return folders.hasNext() ? folders.next() : parent.createFolder(name);
+}
+
+function cleanFolderName_(assetNumber) {
+  return String(assetNumber || 'NO-ASSET-NUMBER')
+    .replace(/[\\/:*?"<>|#%{}~&]/g, '-')
+    .trim();
+}
+
+function dataUrlToBlob_(dataUrl, filename) {
+  const parts = String(dataUrl).split(',');
+  const metadata = parts[0];
+  const base64 = parts[1];
+  const contentTypeMatch = metadata.match(/data:(.*?);base64/);
+  const contentType = contentTypeMatch ? contentTypeMatch[1] : 'image/jpeg';
+  const bytes = Utilities.base64Decode(base64);
+  return Utilities.newBlob(bytes, contentType, filename);
+}
+
+function syncExistingPhotoFoldersToAssets() {
+  ensureSetup_();
+
+  const root = getRootPhotoFolder_();
+  const ss = SpreadsheetApp.getActive();
+  const sheet = ss.getSheetByName(SHEET_ASSETS);
+
+  const values = sheet.getDataRange().getValues();
+  const headers = values[0].map(String);
+
+  const assetNumberCol = headers.indexOf('Asset Number');
+  const photoFolderCol = headers.indexOf('Photo Folder URL');
+  const photoFilesCol = headers.indexOf('Photo File URLs');
+  const lastUpdatedCol = headers.indexOf('Last Updated');
+
+  if (assetNumberCol === -1) {
+    throw new Error('Missing Asset Number column.');
+  }
+
+  let updatedCount = 0;
+  let missingCount = 0;
+
+  for (let r = 1; r < values.length; r++) {
+    const assetNumber = String(values[r][assetNumberCol] || '').trim();
+    if (!assetNumber) continue;
+
+    const folders = root.getFoldersByName(assetNumber);
+
+    if (!folders.hasNext()) {
+      missingCount++;
+      continue;
+    }
+
+    const folder = folders.next();
+    const fileUrls = [];
+
+    const files = folder.getFiles();
+    while (files.hasNext()) {
+      const file = files.next();
+      fileUrls.push(file.getUrl());
+    }
+
+    if (photoFolderCol >= 0) {
+      sheet.getRange(r + 1, photoFolderCol + 1).setValue(folder.getUrl());
+    }
+
+    if (photoFilesCol >= 0) {
+      sheet.getRange(r + 1, photoFilesCol + 1).setValue(fileUrls.join('\n'));
+    }
+
+    if (lastUpdatedCol >= 0) {
+      sheet.getRange(r + 1, lastUpdatedCol + 1).setValue(new Date());
+    }
+
+    updatedCount++;
+  }
+
+  SpreadsheetApp.getUi().alert(
+    'Photo folder sync complete.\n\nUpdated assets: ' +
+    updatedCount +
+    '\nAssets without matching folder: ' +
+    missingCount
+  );
 }
