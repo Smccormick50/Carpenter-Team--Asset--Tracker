@@ -262,7 +262,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-s
 
   <div class="team-content">
     <div class="seed-banner" id="seed-banner">
-      ⚠️ Database is empty — click to load all Green Team tools.
+      <span>⚠️ Database is empty — click to load all tools.</span>
       <button onclick="seedDatabase()">Load Tools Now</button>
     </div>
 
@@ -1163,7 +1163,11 @@ window.importFromExcel = async function(input) {
       };
 
       const teamId = currentTeamId;
-      let added = 0, skipped = 0;
+      let added = 0, skipped = 0, dupes = 0;
+      // Build a set of existing asset numbers for this team (case-insensitive)
+      const existingNums = new Set(
+        assets.filter(a=>a.team===teamId).map(a=>(a.assetNumber||"").toLowerCase().trim())
+      );
       const btn = document.getElementById("import-btn");
       btn.disabled = true; btn.textContent = "Importing…";
 
@@ -1172,6 +1176,8 @@ window.importFromExcel = async function(input) {
         const brand       = col(row, "Brand");
         const toolDesc    = col(row, "Tool Description", "toolDescription", "Description", "Tool");
         if (!assetNumber || !brand || !toolDesc) { skipped++; continue; }
+        // Skip duplicates — asset number already exists on this team
+        if (existingNums.has(assetNumber.toLowerCase())) { dupes++; continue; }
 
         // Generate record ID: GTREC-XXXX style using timestamp+counter
         const pad = n => String(n).padStart(4,"0");
@@ -1198,6 +1204,7 @@ window.importFromExcel = async function(input) {
         try {
           const ref = await addDoc(collection(db, "assets"), data);
           assets.push({ id: ref.id, ...data });
+          existingNums.add(assetNumber.toLowerCase()); // prevent in-file dupes too
           added++;
         } catch(err) {
           console.error("Import row failed:", err, row);
@@ -1207,9 +1214,11 @@ window.importFromExcel = async function(input) {
 
       updateCounts(); renderTeamHeader(); populateBrands(); renderGrid();
       btn.disabled = false; btn.textContent = "Import Excel";
-      const msg = `Imported ${added} asset${added!==1?"s":""}` +
-                  (skipped ? ` (${skipped} row${skipped!==1?"s":""} skipped — missing required fields)` : " ✓");
-      showToast(msg, skipped && !added ? "error" : "success");
+      const parts = [`Imported ${added} asset${added!==1?"s":""}`];
+      if (dupes)   parts.push(`${dupes} duplicate${dupes!==1?"s":""} skipped`);
+      if (skipped) parts.push(`${skipped} row${skipped!==1?"s":""} skipped — missing fields`);
+      const msg = parts.join(" · ") + (dupes||skipped ? "" : " ✓");
+      showToast(msg, skipped && !added && !dupes ? "error" : "success");
     } catch(err) {
       showToast("Import failed: " + err.message, "error");
       console.error(err);
