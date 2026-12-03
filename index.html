@@ -43,7 +43,8 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-s
 .btn-secondary:hover{background:#cdd6cd;}
 .btn-danger{background:var(--danger);color:white;}
 .btn-danger:hover{background:#921c14;}
-.btn-sm{padding:7px 13px;font-size:13px;border-radius:6px;}
+.btn-sm{padding:7px 13px;font-size:13px;border-radius:6px;background:var(--border);color:#1a2b22;}
+.btn-sm:hover{background:#cdd6cd;}
 .btn-icon{background:none;border:none;cursor:pointer;color:var(--muted);padding:6px;border-radius:6px;display:inline-flex;align-items:center;}
 .btn-icon:hover{background:var(--border);}
 .auth-error{color:var(--danger);font-size:13px;margin-top:12px;text-align:center;min-height:18px;}
@@ -199,6 +200,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-s
 @media(min-width:640px){.overlay{align-items:center;}.sheet{border-radius:20px;max-height:85vh;}}
 @media(max-width:640px){.detail-fields{grid-template-columns:1fr;}.form-row{grid-template-columns:1fr;}.nav-user{display:none;}}
 </style>
+<script src="https://cdn.sheetjs.com/xlsx-latest/package/dist/xlsx.full.min.js"></script>
 </head>
 <body>
 
@@ -265,6 +267,15 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-s
       <select id="brand-filter" class="filter-select" onchange="renderGrid()">
         <option value="">All Brands</option>
       </select>
+      <button class="btn btn-sm" onclick="exportToExcel()" title="Export assets to Excel">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        Export Excel
+      </button>
+      <button class="btn btn-sm" id="import-btn" onclick="document.getElementById('import-file-input').click()" title="Import assets from Excel">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+        Import Excel
+      </button>
+      <input type="file" id="import-file-input" accept=".xlsx,.xls,.csv" style="display:none" onchange="importFromExcel(this)">
     </div>
 
     <div class="status-tabs">
@@ -982,6 +993,115 @@ window.showToast=function(msg,type=""){
   const t=document.getElementById("toast");
   t.textContent=msg;t.className="show"+(type?" "+type:"");
   clearTimeout(_tt);_tt=setTimeout(()=>t.className="",3200);
+};
+
+// ── Excel Export ──
+window.exportToExcel = function() {
+  const teamAssets = assets.filter(a => a.team === currentTeamId);
+  if (!teamAssets.length) { showToast("No assets to export.", "error"); return; }
+  const rows = teamAssets.map(a => ({
+    "Record ID":        a.recordId        || "",
+    "Asset Number":     a.assetNumber     || "",
+    "Brand":            a.brand           || "",
+    "Tool Description": a.toolDescription || "",
+    "Model Number":     a.modelNumber     || "",
+    "Serial Number":    a.serialNumber    || "",
+    "Asset Tag":        a.assetTag        || "",
+    "Location":         a.location        || "",
+    "Assigned To":      a.assignedTo      || "",
+    "Notes":            a.notes           || "",
+    "Status":           a.status          || "Active",
+    "Team":             a.team            || ""
+  }));
+  const ws = XLSX.utils.json_to_sheet(rows);
+  // Auto-width columns
+  const colWidths = Object.keys(rows[0]).map(k => ({
+    wch: Math.max(k.length, ...rows.map(r => String(r[k]).length)) + 2
+  }));
+  ws["!cols"] = colWidths;
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, "Assets");
+  const teamName = (currentTeam().name || currentTeamId).replace(/\s+/g, "_");
+  XLSX.writeFile(wb, `${teamName}_Assets_${new Date().toISOString().slice(0,10)}.xlsx`);
+  showToast(`Exported ${rows.length} assets ✓`, "success");
+};
+
+// ── Excel Import ──
+window.importFromExcel = async function(input) {
+  const file = input.files[0];
+  if (!file) return;
+  input.value = ""; // reset so same file can be re-uploaded
+  const reader = new FileReader();
+  reader.onload = async e => {
+    try {
+      const wb = XLSX.read(e.target.result, { type: "array" });
+      const ws = wb.Sheets[wb.SheetNames[0]];
+      const rows = XLSX.utils.sheet_to_json(ws, { defval: "" });
+      if (!rows.length) { showToast("No rows found in file.", "error"); return; }
+
+      // Map spreadsheet columns (flexible — matches headers case-insensitively)
+      const normalize = s => String(s).toLowerCase().replace(/[\s_-]/g, "");
+      const col = (row, ...keys) => {
+        for (const k of Object.keys(row)) {
+          if (keys.some(key => normalize(k) === normalize(key))) return String(row[k]).trim();
+        }
+        return "";
+      };
+
+      const teamId = currentTeamId;
+      let added = 0, skipped = 0;
+      const btn = document.getElementById("import-btn");
+      btn.disabled = true; btn.textContent = "Importing…";
+
+      for (const row of rows) {
+        const assetNumber = col(row, "Asset Number", "assetNumber", "Asset#", "AssetNumber");
+        const brand       = col(row, "Brand");
+        const toolDesc    = col(row, "Tool Description", "toolDescription", "Description", "Tool");
+        if (!assetNumber || !brand || !toolDesc) { skipped++; continue; }
+
+        // Generate record ID: GTREC-XXXX style using timestamp+counter
+        const pad = n => String(n).padStart(4,"0");
+        const recordId = col(row, "Record ID", "recordId", "RecordID") ||
+                         `IMP-${Date.now().toString(36).toUpperCase().slice(-4)}-${pad(added+1)}`;
+
+        const data = {
+          recordId,
+          assetNumber,
+          brand:           brand.toUpperCase(),
+          toolDescription: toolDesc.toUpperCase(),
+          modelNumber:     col(row, "Model Number", "modelNumber", "Model"),
+          serialNumber:    col(row, "Serial Number", "serialNumber", "Serial"),
+          assetTag:        col(row, "Asset Tag", "assetTag", "Tag") || "",
+          location:        col(row, "Location") || "Green Team",
+          assignedTo:      col(row, "Assigned To", "assignedTo", "Assigned") || "",
+          notes:           col(row, "Notes") || "",
+          status:          col(row, "Status") || "Active",
+          team:            col(row, "Team") || teamId,
+          photos:          [],
+          createdAt:       serverTimestamp()
+        };
+
+        try {
+          const ref = await addDoc(collection(db, "assets"), data);
+          assets.push({ id: ref.id, ...data });
+          added++;
+        } catch(err) {
+          console.error("Import row failed:", err, row);
+          skipped++;
+        }
+      }
+
+      updateCounts(); renderTeamHeader(); populateBrands(); renderGrid();
+      btn.disabled = false; btn.textContent = "Import Excel";
+      const msg = `Imported ${added} asset${added!==1?"s":""}` +
+                  (skipped ? ` (${skipped} row${skipped!==1?"s":""} skipped — missing required fields)` : " ✓");
+      showToast(msg, skipped && !added ? "error" : "success");
+    } catch(err) {
+      showToast("Import failed: " + err.message, "error");
+      console.error(err);
+    }
+  };
+  reader.readAsArrayBuffer(file);
 };
 </script>
 </body>
