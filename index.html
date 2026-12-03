@@ -200,7 +200,6 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-s
 @media(min-width:640px){.overlay{align-items:center;}.sheet{border-radius:20px;max-height:85vh;}}
 @media(max-width:640px){.detail-fields{grid-template-columns:1fr;}.form-row{grid-template-columns:1fr;}.nav-user{display:none;}}
 </style>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 </head>
 <body>
 
@@ -427,6 +426,7 @@ import { getFirestore, collection, getDocs, addDoc, setDoc, deleteDoc, doc, quer
   from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import { getFunctions, httpsCallable }
   from "https://www.gstatic.com/firebasejs/10.12.2/firebase-functions.js";
+import * as XLSX from "https://cdn.jsdelivr.net/npm/xlsx@0.18.5/+esm";
 
 // ════════════════════════════════════════════
 //  🔧 YOUR FIREBASE CONFIG — paste values here
