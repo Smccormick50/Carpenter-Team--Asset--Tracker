@@ -426,7 +426,7 @@ import { getFirestore, collection, getDocs, addDoc, setDoc, deleteDoc, doc, quer
   from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import { getFunctions, httpsCallable }
   from "https://www.gstatic.com/firebasejs/10.12.2/firebase-functions.js";
-import * as XLSX from "https://cdn.jsdelivr.net/npm/xlsx@0.18.5/+esm";
+// XLSX loaded on demand in exportToExcel / importFromExcel
 
 // ════════════════════════════════════════════
 //  🔧 YOUR FIREBASE CONFIG — paste values here
@@ -996,9 +996,17 @@ window.showToast=function(msg,type=""){
 };
 
 // ── Excel Export ──
-window.exportToExcel = function() {
+window.exportToExcel = async function() {
   const teamAssets = assets.filter(a => a.team === currentTeamId);
   if (!teamAssets.length) { showToast("No assets to export.", "error"); return; }
+  let XLSX;
+  try {
+    ({ default: XLSX } = await import("https://cdn.jsdelivr.net/npm/xlsx@0.18.5/+esm").catch(
+      () => import("https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js")
+    ));
+    if (!XLSX) XLSX = window.XLSX;
+  } catch(e) {}
+  if (!XLSX) { showToast("Excel library failed to load — check internet connection.", "error"); return; }
   const rows = teamAssets.map(a => ({
     "Record ID":        a.recordId        || "",
     "Asset Number":     a.assetNumber     || "",
@@ -1030,7 +1038,15 @@ window.exportToExcel = function() {
 window.importFromExcel = async function(input) {
   const file = input.files[0];
   if (!file) return;
-  input.value = ""; // reset so same file can be re-uploaded
+  input.value = "";
+  let XLSX;
+  try {
+    ({ default: XLSX } = await import("https://cdn.jsdelivr.net/npm/xlsx@0.18.5/+esm").catch(
+      () => import("https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js")
+    ));
+    if (!XLSX) XLSX = window.XLSX;
+  } catch(e) {}
+  if (!XLSX) { showToast("Excel library failed to load — check internet connection.", "error"); return; }
   const reader = new FileReader();
   reader.onload = async e => {
     try {
