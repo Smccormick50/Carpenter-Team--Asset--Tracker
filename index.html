@@ -466,7 +466,7 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
 import { initializeApp }  from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged, createUserWithEmailAndPassword }
   from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
-import { getFirestore, collection, getDocs, addDoc, setDoc, deleteDoc, doc, query, orderBy, serverTimestamp }
+import { getFirestore, collection, getDocs, getDoc, addDoc, setDoc, deleteDoc, doc, query, orderBy, serverTimestamp }
   from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import { getFunctions, httpsCallable }
   from "https://www.gstatic.com/firebasejs/10.12.2/firebase-functions.js";
@@ -512,9 +512,14 @@ onAuthStateChanged(auth, async user => {
     // Load user role from Firestore users collection
     try {
       const userDoc = await getDocs(query(collection(db,"users")));
-      const myDoc = userDoc.docs.find(d => d.data().email === user.email);
+      const myDoc = userDoc.docs.find(d =>
+        (d.data().email||"").toLowerCase() === (user.email||"").toLowerCase()
+      );
       currentUserRole = myDoc?.data()?.role || "member";
+      // Debug: log what we found
+      console.log("[Auth] email:", user.email, "| matched doc:", myDoc?.id, "| role:", currentUserRole);
     } catch(e) {
+      console.error("[Auth] role load error:", e);
       currentUserRole = "member";
     }
 
@@ -567,7 +572,9 @@ async function loadAll() {
       for(const dt of DEFAULT_TEAMS) { if(!teams.find(t=>t.id===dt.id)) teams.unshift(dt); }
     }
     const aSnap = await getDocs(query(collection(db,"assets"), orderBy("assetNumber")));
-    assets = aSnap.docs.map(d=>({id:d.id,...d.data()}));
+    // Deduplicate by Firestore doc id in case of multiple loads
+    const seen=new Set();
+    assets = aSnap.docs.reduce((arr,d)=>{if(!seen.has(d.id)){seen.add(d.id);arr.push({id:d.id,...d.data()});}return arr;},[]);
     // Show seed banner if any team defined in SEED_ASSETS is missing assets in Firestore
     const seededTeams = [...new Set(SEED_ASSETS.map(a=>a.team))];
     const missingTeams = seededTeams.filter(t=>!assets.some(a=>a.team===t));
@@ -782,14 +789,26 @@ function cardHTML(a) {
 }
 
 // ── Detail ──
-window.openDetail = function(id) {
+window.openDetail = async function(id) {
+  // Always re-fetch from Firestore so photos/edits made in other tabs are current
+  try {
+    const snap = await getDoc(doc(db,"assets",id));
+    if(snap.exists()){
+      const fresh={id:snap.id,...snap.data()};
+      const idx=assets.findIndex(x=>x.id===id);
+      if(idx!==-1) assets[idx]=fresh;
+      // intentionally do NOT push if not found — avoids duplicates
+    }
+  } catch(e){ /* fall through to cached copy */ }
   const a=assets.find(x=>x.id===id);
   if(!a) return;
   const t=teams.find(x=>x.id===a.team)||currentTeam();
   const isAdmin=currentUserRole==="admin";
   document.getElementById("detail-title").textContent=`${a.assetNumber} – ${a.brand}`;
   const photoArr=a.photos||[];
-  const photos=photoArr.map((p,i)=>`<img class="detail-photo" src="${p}" alt="photo" onclick="openLightbox(${JSON.stringify(photoArr)},${i})">`).join("")||`<p style="color:var(--muted);font-size:13px;">No photos on file</p>`;
+  // Store photos on window so onclick doesn't need to embed JSON in HTML attribute
+  window._currentDetailPhotos = photoArr;
+  const photos=photoArr.map((p,i)=>`<img class="detail-photo" src="${p}" alt="photo" onclick="openLightbox(window._currentDetailPhotos,${i})">`).join("")||`<p style="color:var(--muted);font-size:13px;">No photos on file</p>`;
   const f=(lbl,val,full)=>`<div class="detail-field${full?" full-width":""}"><label>${lbl}</label><div class="val${val?"":" empty"}">${val||"—"}</div></div>`;
 
   // Status buttons — both roles can move between statuses
