@@ -234,7 +234,6 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-s
       <div class="auth-logo-title">Asset Tracker</div>
       <div class="auth-logo-sub">Store 730 · Sign in to continue</div>
     </div>
-    </div>
     <div class="form-group">
       <label>Email</label>
       <input type="email" id="login-email" placeholder="you@mccoys.com" autocomplete="username">
@@ -245,6 +244,9 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-s
     </div>
     <button class="btn btn-primary btn-block" id="login-btn" onclick="doLogin()">Sign In</button>
     <div class="auth-error" id="auth-error"></div>
+    <div style="text-align:center;margin-top:12px;">
+      <a href="#" onclick="forgotPassword();return false;" style="font-size:13px;color:var(--green);text-decoration:none;opacity:.8;">Forgot password?</a>
+    </div>
   </div>
 </div>
 
@@ -474,7 +476,7 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
 </script>
 <script type="module">
 import { initializeApp }  from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
-import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged, createUserWithEmailAndPassword }
+import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged, createUserWithEmailAndPassword, sendPasswordResetEmail }
   from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import { getFirestore, collection, getDocs, getDoc, addDoc, setDoc, deleteDoc, doc, query, orderBy, serverTimestamp }
   from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
@@ -568,6 +570,26 @@ window.doLogin = async function() {
 };
 window.doLogout = () => signOut(auth);
 document.getElementById("login-password").addEventListener("keydown", e=>{ if(e.key==="Enter") doLogin(); });
+
+window.forgotPassword = async function() {
+  const email = document.getElementById("login-email").value.trim();
+  const errEl = document.getElementById("auth-error");
+  errEl.style.color = "var(--danger)";
+  if (!email) {
+    errEl.textContent = "Enter your email above, then click Forgot password.";
+    return;
+  }
+  try {
+    await sendPasswordResetEmail(auth, email);
+    errEl.style.color = "var(--green)";
+    errEl.textContent = "✓ Password reset email sent — check your inbox.";
+  } catch(e) {
+    const msg = e.code === "auth/user-not-found" ? "No account found with that email."
+              : e.code === "auth/invalid-email"  ? "Invalid email address."
+              : e.message;
+    errEl.textContent = msg;
+  }
+};
 document.getElementById("login-email").addEventListener("keydown",   e=>{ if(e.key==="Enter") document.getElementById("login-password").focus(); });
 
 // ── Load all ──
